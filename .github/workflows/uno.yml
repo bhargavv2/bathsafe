@@ -1,0 +1,27 @@
+name: BathSafe Uno
+on:
+  push:
+    paths: ['arduino/**', 'raspberry-pi/**', '.github/workflows/uno.yml']
+  pull_request:
+    paths: ['arduino/**', 'raspberry-pi/**', '.github/workflows/uno.yml']
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install Uno core and sensor libraries
+        run: |
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          arduino-cli lib install "Adafruit Unified Sensor" "DHT sensor library"
+      - name: Compile standalone tests and integrated firmware
+        run: |
+          for sketch in arduino/tests/*/ arduino/bathsafe_prototype; do
+            echo "Compiling $sketch"
+            arduino-cli compile --fqbn arduino:avr:uno "$sketch"
+          done
+      - name: Test the Pi serial bridge
+        run: python3 -B -m unittest discover -s raspberry-pi -v

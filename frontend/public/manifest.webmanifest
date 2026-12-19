@@ -1,0 +1,17 @@
+{
+  "name": "BathSafe — Safety Check-In",
+  "short_name": "BathSafe",
+  "description": "Elder-accessible bathroom safety check-in, air hazard monitor, and real-time family alerts.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b241b",
+  "theme_color": "#113327",
+  "icons": [
+    {
+      "src": "/bathsafe-logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}

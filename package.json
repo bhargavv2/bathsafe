@@ -1,0 +1,11 @@
+{
+  "name": "bathsafe",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "npm --prefix frontend run build && npm --prefix backend run build:lambda",
+    "test": "npm --prefix backend test",
+    "vercel-build": "node vercel-build.mjs"
+  }
+}

@@ -1,0 +1,9 @@
+aws_region            = "ap-south-1"
+environment           = "prod"
+ses_from_email        = "alerts@yourdomain.com"
+ops_alert_email       = "ops@yourdomain.com"
+voice_origination_id  = ""
+waf_rate_limit        = 500
+google_client_id      = ""
+google_client_secret  = ""
+cognito_domain_prefix = "bathsafe-auth-prod"

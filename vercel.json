@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "framework": null,
+  "installCommand": "true",
+  "buildCommand": "node vercel-build.mjs",
+  "outputDirectory": "dist",
+  "regions": ["sin1"],
+  "functions": {
+    "api/index.mjs": {
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index.mjs" },
+    { "source": "/ack/(.*)", "destination": "/index.html" },
+    { "source": "/auth/callback", "destination": "/index.html" }
+  ]
+}

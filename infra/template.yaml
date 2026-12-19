@@ -1,0 +1,671 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  BathSafe Full-AWS Serverless Architecture — CloudFront + S3 (OAC),
+  WAFv2 (DDoS + SQLi), API Gateway REST API + Throttling, Cognito User Pool,
+  Lambda (arm64), KMS-encrypted DynamoDB with PITR, EventBridge Scheduler + SQS DLQ,
+  SNS per-contact topics, SES, Polly + End User Messaging Voice, and AWS Backup.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  PublicBaseUrl:
+    Type: String
+    Default: ''
+  SesFromEmail:
+    Type: String
+    Default: alerts@bathsafe.example.com
+  OpsAlertEmail:
+    Type: String
+    Default: ops@bathsafe.example.com
+  VoiceOriginationId:
+    Type: String
+    Default: ''
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures:
+      - arm64
+    MemorySize: 512
+    Timeout: 15
+    Tracing: Active
+    Environment:
+      Variables:
+        NODE_ENV: production
+        USERS_TABLE: !Ref UsersTable
+        CONTACTS_TABLE: !Ref ContactsTable
+        SESSIONS_TABLE: !Ref SessionsTable
+        ALERTS_TABLE: !Ref AlertsTable
+        KMS_KEY_ID: !Ref BathSafeKmsKey
+        COGNITO_USER_POOL_ID: !Ref BathSafeUserPool
+        COGNITO_CLIENT_ID: !Ref BathSafeUserPoolClient
+        BATHSAFE_SES_FROM_EMAIL: !Ref SesFromEmail
+        BATHSAFE_VOICE_ORIGINATION_ID: !Ref VoiceOriginationId
+        BATHSAFE_USE_AWS_SNS: 'true'
+        BATHSAFE_USE_AWS_VOICE: 'true'
+        SCHEDULER_DLQ_ARN: !GetAtt SchedulerDlq.Arn
+        SCHEDULER_GROUP_NAME: !Ref BathSafeScheduleGroup
+
+Resources:
+  # ============================================================
+  # 1. KMS Encryption Key (At-Rest Encryption + Annual Rotation)
+  # ============================================================
+  BathSafeKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: BathSafe CMK for DynamoDB, SNS, SQS, S3, and Backup encryption
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableRootPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+          - Sid: AllowAwsServicesUseOfKey
+            Effect: Allow
+            Principal:
+              Service:
+                - sns.amazonaws.com
+                - sqs.amazonaws.com
+                - dynamodb.amazonaws.com
+                - logs.amazonaws.com
+                - s3.amazonaws.com
+                - cloudfront.amazonaws.com
+            Action:
+              - kms:Encrypt*
+              - kms:Decrypt*
+              - kms:ReEncrypt*
+              - kms:GenerateDataKey*
+              - kms:Describe*
+            Resource: '*'
+
+  BathSafeKmsAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/bathsafe-${EnvironmentName}
+      TargetKeyId: !Ref BathSafeKmsKey
+
+  # ============================================================
+  # 2. DynamoDB Tables (KMS Encrypted + PITR + On-Demand Scale)
+  # ============================================================
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub bathsafe-users-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref BathSafeKmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: emailHash
+          AttributeType: S
+        - AttributeName: familyStatusCode
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailHashIndex
+          KeySchema:
+            - AttributeName: emailHash
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: FamilyCodeIndex
+          KeySchema:
+            - AttributeName: familyStatusCode
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  ContactsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub bathsafe-contacts-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref BathSafeKmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: id
+          KeyType: RANGE
+
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub bathsafe-sessions-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref BathSafeKmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: startedAt
+          AttributeType: N
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserStartedIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: startedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub bathsafe-alerts-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !Ref BathSafeKmsKey
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: ttlEpochSec
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+        - AttributeName: sessionId
+          AttributeType: S
+        - AttributeName: userId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: SessionAlertsIndex
+          KeySchema:
+            - AttributeName: sessionId
+              KeyType: HASH
+            - AttributeName: sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: UserDevicesIndex
+          KeySchema:
+            - AttributeName: userId
+              KeyType: HASH
+            - AttributeName: pk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ============================================================
+  # 3. Cognito Authentication & Authorization
+  # ============================================================
+  BathSafeUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub bathsafe-users-${EnvironmentName}
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Schema:
+        - Name: bathsafeUserId
+          AttributeDataType: String
+          Mutable: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+
+  BathSafeUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub bathsafe-web-${EnvironmentName}
+      UserPoolId: !Ref BathSafeUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ============================================================
+  # 4. EventBridge Scheduler, SQS DLQ, and SNS Ops Alerts
+  # ============================================================
+  BathSafeScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub bathsafe-timers-${EnvironmentName}
+
+  SchedulerDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub bathsafe-scheduler-dlq-${EnvironmentName}
+      KmsMasterKeyId: !Ref BathSafeKmsKey
+      MessageRetentionPeriod: 1209600
+
+  OpsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub bathsafe-ops-alerts-${EnvironmentName}
+      KmsMasterKeyId: !Ref BathSafeKmsKey
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref OpsAlertEmail
+
+  SchedulerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeSchedulerTargetAndDlq
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt BathSafeSchedulerFunction.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt SchedulerDlq.Arn
+
+  # ============================================================
+  # 5. API Gateway REST API + WAFv2 + Lambda Compute
+  # ============================================================
+  BathSafeRestApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub bathsafe-api-${EnvironmentName}
+      StageName: !Ref EnvironmentName
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingBurstLimit: 2000
+          ThrottlingRateLimit: 1000
+      Cors:
+        AllowMethods: "'GET,POST,PUT,PATCH,DELETE,OPTIONS'"
+        AllowHeaders: "'Authorization,Content-Type,X-Device-Id,X-Timestamp,X-Signature'"
+        AllowOrigin: "'*'"
+
+  BathSafeApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub bathsafe-api-${EnvironmentName}
+      CodeUri: ../backend/dist
+      Handler: handlers/lambda.apiHandler
+      Environment:
+        Variables:
+          BATHSAFE_PUBLIC_URL: !Sub https://${BathSafeCloudFront.DomainName}
+          SCHEDULER_TARGET_LAMBDA_ARN: !GetAtt BathSafeSchedulerFunction.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerExecutionRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ContactsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SessionsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - KMSDecryptPolicy:
+            KeyId: !Ref BathSafeKmsKey
+        - Statement:
+            - Effect: Allow
+              Action:
+                - kms:GenerateDataKey*
+                - kms:Encrypt*
+                - scheduler:CreateSchedule
+                - scheduler:DeleteSchedule
+                - iam:PassRole
+                - ses:SendEmail
+                - sns:CreateTopic
+                - sns:Subscribe
+                - sns:ListSubscriptionsByTopic
+                - sns:Publish
+                - polly:SynthesizeSpeech
+                - sms-voice:SendVoiceMessage
+                - cognito-idp:SignUp
+                - cognito-idp:AdminConfirmSignUp
+                - cognito-idp:AdminCreateUser
+                - cognito-idp:AdminSetUserPassword
+                - cognito-idp:InitiateAuth
+              Resource: '*'
+      Events:
+        ApiProxy:
+          Type: Api
+          Properties:
+            RestApiId: !Ref BathSafeRestApi
+            Path: /{proxy+}
+            Method: ANY
+
+  BathSafeSchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub bathsafe-scheduler-${EnvironmentName}
+      CodeUri: ../backend/dist
+      Handler: handlers/lambda.schedulerHandler
+      Environment:
+        Variables:
+          BATHSAFE_PUBLIC_URL: !Sub https://${BathSafeCloudFront.DomainName}
+          SCHEDULER_TARGET_LAMBDA_ARN: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:bathsafe-scheduler-${EnvironmentName}
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerExecutionRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref UsersTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ContactsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SessionsTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref AlertsTable
+        - KMSDecryptPolicy:
+            KeyId: !Ref BathSafeKmsKey
+        - Statement:
+            - Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+                - iam:PassRole
+                - ses:SendEmail
+                - sns:Publish
+                - polly:SynthesizeSpeech
+                - sms-voice:SendVoiceMessage
+              Resource: '*'
+
+  # ============================================================
+  # 6. S3 Static UI + CloudFront (OAC) + WAFv2 Association
+  # ============================================================
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub bathsafe-frontend-${AWS::AccountId}-${EnvironmentName}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !Ref BathSafeKmsKey
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  FrontendOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub bathsafe-oac-${EnvironmentName}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub ${FrontendBucket.Arn}/*
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${BathSafeCloudFront}
+
+  BathSafeCloudFront:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: S3FrontendOrigin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !Ref FrontendOac
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: ApiGatewayOrigin
+            DomainName: !Sub ${BathSafeRestApi}.execute-api.${AWS::Region}.amazonaws.com
+            OriginPath: !Sub /${EnvironmentName}
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+        DefaultCacheBehavior:
+          TargetOriginId: S3FrontendOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: ApiGatewayOrigin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # AllViewerExceptHostHeader
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+
+  BathSafeRegionalWaf:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub bathsafe-waf-${EnvironmentName}
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        CloudWatchMetricsEnabled: true
+        MetricName: BathSafeWafMetrics
+        SampledRequestsEnabled: true
+      Rules:
+        - Name: RateLimitDdosProtection
+          Priority: 1
+          Action:
+            Block: {}
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitDdos
+            SampledRequestsEnabled: true
+          Statement:
+            RateBasedStatement:
+              Limit: 500
+              AggregateKeyType: IP
+        - Name: AWSManagedCommonRules
+          Priority: 2
+          OverrideAction:
+            None: {}
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRules
+            SampledRequestsEnabled: true
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+        - Name: AWSManagedSQLiRules
+          Priority: 3
+          OverrideAction:
+            None: {}
+          VisibilityConfig:
+            CloudWatchMetricsEnabled: true
+            MetricName: SQLiRules
+            SampledRequestsEnabled: true
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesSQLiRuleSet
+
+  BathSafeApiWafAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    DependsOn: BathSafeRestApiStage
+    Properties:
+      ResourceArn: !Sub arn:aws:apigateway:${AWS::Region}::/restapis/${BathSafeRestApi}/stages/${EnvironmentName}
+      WebACLArn: !GetAtt BathSafeRegionalWaf.Arn
+
+  # ============================================================
+  # 7. Disaster Recovery: AWS Backup Daily Vault & CloudWatch Alarms
+  # ============================================================
+  BathSafeBackupVault:
+    Type: AWS::Backup::BackupVault
+    Properties:
+      BackupVaultName: !Sub bathsafe-dr-vault-${EnvironmentName}
+      EncryptionKeyArn: !GetAtt BathSafeKmsKey.Arn
+
+  BathSafeBackupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: backup.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores
+
+  BathSafeBackupPlan:
+    Type: AWS::Backup::BackupPlan
+    Properties:
+      BackupPlan:
+        BackupPlanName: !Sub bathsafe-daily-dr-${EnvironmentName}
+        BackupPlanRule:
+          - RuleName: DailySnapshot35DayRetention
+            TargetBackupVault: !Ref BathSafeBackupVault
+            ScheduleExpression: cron(0 2 * * ? *)
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 180
+            Lifecycle:
+              DeleteAfterDays: 35
+
+  BathSafeBackupSelection:
+    Type: AWS::Backup::BackupSelection
+    Properties:
+      BackupPlanId: !Ref BathSafeBackupPlan
+      BackupSelection:
+        SelectionName: BathSafeDynamoTables
+        IamRoleArn: !GetAtt BathSafeBackupRole.Arn
+        Resources:
+          - !GetAtt UsersTable.Arn
+          - !GetAtt ContactsTable.Arn
+          - !GetAtt SessionsTable.Arn
+          - !GetAtt AlertsTable.Arn
+
+  ApiLambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub bathsafe-api-errors-${EnvironmentName}
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref BathSafeApiFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref OpsAlertsTopic
+
+  SchedulerDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub bathsafe-dlq-depth-${EnvironmentName}
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SchedulerDlq.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Ref OpsAlertsTopic
+
+Outputs:
+  CloudFrontUrl:
+    Description: Public HTTPS URL for BathSafe SPA + /api/*
+    Value: !Sub https://${BathSafeCloudFront.DomainName}
+  CloudFrontDistributionId:
+    Description: CloudFront Distribution ID for cache invalidations
+    Value: !Ref BathSafeCloudFront
+  FrontendBucketName:
+    Description: S3 Bucket hosting frontend static build
+    Value: !Ref FrontendBucket
+  ApiGatewayUrl:
+    Description: Direct API Gateway REST API endpoint
+    Value: !Sub https://${BathSafeRestApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}
+  CognitoUserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref BathSafeUserPool
+  CognitoClientId:
+    Description: Cognito App Client ID
+    Value: !Ref BathSafeUserPoolClient
+  KmsKeyArn:
+    Description: Customer-Managed KMS Key ARN
+    Value: !GetAtt BathSafeKmsKey.Arn

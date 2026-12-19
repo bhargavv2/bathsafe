@@ -1,0 +1,34 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "bath safe",
+      "intents": [
+        {
+          "name": "StartBathIntent",
+          "samples": [
+            "start my bath",
+            "I am going for a bath",
+            "start bath check in"
+          ]
+        },
+        {
+          "name": "CompleteBathIntent",
+          "samples": [
+            "I am done",
+            "I'm done",
+            "I am safe",
+            "finished bathing"
+          ]
+        },
+        {
+          "name": "ExtendBathIntent",
+          "samples": [
+            "ten more minutes",
+            "give me ten more minutes",
+            "extend my bath"
+          ]
+        }
+      ]
+    }
+  }
+}
