@@ -125,7 +125,7 @@ Measured for **1,000 active elders (~30,000 baths/month)**:
 ## 6. ESP32, Arduino Prototype & Raspberry Pi Gateway
 
 <p align="center">
-  <img src="docs/images/hardware-prototype.webp" alt="BathSafe Arduino Uno & Multi-Sensor Hardware Bench Prototype" width="85%" />
+  <img width="4160" height="3120" alt="WhatsApp Image 2026-12-20 at 15 29 20" src="https://github.com/user-attachments/assets/42191c16-5002-4e00-a980-68a21b1d446a" />
 </p>
 
 All hardware sketches, sensor verification tests, and gateway bridges live in [`arduino/`](arduino/) and [`raspberry-pi/`](raspberry-pi/), with 1-click copy-paste setup tabs (`WiFi Multi-Sensor Code`, `Bench Prototype Sketch`, `Pi Gateway Bridge`, `6 Sensor Tests`, `USB Serial Hub`, `USB Bridge Command`) inside the BathSafe dashboard:
