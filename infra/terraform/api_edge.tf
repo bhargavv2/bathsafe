@@ -55,12 +55,18 @@ locals {
     "POST /api/ack/{proxy+}",
     "GET /api/family-status/{proxy+}",
     "POST /api/co-alarm/device",
+    "POST /api/sound-sensor/device",
+    "POST /api/temp-sensor/device",
+    "GET /api/voice/twiml",
+    "POST /api/voice/twiml",
     "POST /api/door-sensor/device",
     "POST /api/devices/heartbeat",
     "GET /api/push/{proxy+}",
   ])
 
   protected_routes = toset([
+    "GET /api/bootstrap",
+    "GET /api/live",
     "GET /api/me",
     "GET /api/me/{proxy+}",
     "PATCH /api/me/{proxy+}",
@@ -77,6 +83,8 @@ locals {
     "POST /api/devices",
     "POST /api/devices/{proxy+}",
     "POST /api/co-alarm/simulate",
+    "POST /api/sound-sensor/simulate",
+    "POST /api/temp-sensor/simulate",
     "POST /api/integrations/{proxy+}",
     "POST /api/push/{proxy+}",
   ])
